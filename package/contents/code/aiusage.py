@@ -278,16 +278,42 @@ def chatgpt():
 
 # --- Gemini ---
 
-def _antigravity_server():
+CSRF_ENV_VARS = ("ANTIGRAVITY_SERVER_CSRF_TOKEN", "ANTIGRAVITY_CSRF_TOKEN")
+
+
+def _proc_strings(pid, name):
+    with open(f"/proc/{pid}/{name}", "rb") as f:
+        return f.read().decode(errors="replace").split("\0")
+
+
+def _antigravity_servers():
+    """Yields (pid, csrf_token) for every local Antigravity server we can authenticate to.
+
+    The desktop app runs "language_server"; the IDE runs "agy --hub". Older builds put the
+    token on the command line, Antigravity 2.x passes it through the environment.
+    """
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
-                args = f.read().decode(errors="replace").split("\0")
+            args = _proc_strings(pid, "cmdline")
         except OSError:
             continue
-        if args and "language_server" in os.path.basename(args[0]) and "--csrf_token" in args:
-            return pid, args[args.index("--csrf_token") + 1]
-    return None, None
+        name = os.path.basename(args[0]) if args else ""
+        if "language_server" not in name and name != "agy":
+            continue
+        token = None
+        for i, arg in enumerate(args):
+            if arg == "--csrf_token" and i + 1 < len(args):
+                token = args[i + 1]
+            elif arg.startswith("--csrf_token="):
+                token = arg.split("=", 1)[1]
+        if not token:
+            try:
+                env = dict(v.split("=", 1) for v in _proc_strings(pid, "environ") if "=" in v)
+            except OSError:
+                continue
+            token = next((env[k] for k in CSRF_ENV_VARS if env.get(k)), None)
+        if token:
+            yield pid, token
 
 
 def _listening_ports(pid):
@@ -296,21 +322,24 @@ def _listening_ports(pid):
 
 
 def gemini():
-    pid, csrf = _antigravity_server()
-    if not pid:
+    servers = list(_antigravity_servers())
+    if not servers:
         raise ProviderError("antigravity_not_running", "Open Antigravity to read Gemini quota")
     body = json.dumps({"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": "es"}}).encode()
-    headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1", "X-Codeium-Csrf-Token": csrf}
     insecure = ssl._create_unverified_context()  # SSL localhost
     data = None
-    for port in _listening_ports(pid):
-        for scheme in ("https", "http"):
-            url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus"
-            try:
-                data = http_json(url, headers, body, insecure if scheme == "https" else None)
+    for pid, csrf in servers:
+        headers = {"Content-Type": "application/json", "Connect-Protocol-Version": "1", "X-Codeium-Csrf-Token": csrf}
+        for port in _listening_ports(pid):
+            for scheme in ("https", "http"):
+                url = f"{scheme}://127.0.0.1:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus"
+                try:
+                    data = http_json(url, headers, body, insecure if scheme == "https" else None)
+                    break
+                except Exception:
+                    continue
+            if data:
                 break
-            except Exception:
-                continue
         if data:
             break
     if not data:
